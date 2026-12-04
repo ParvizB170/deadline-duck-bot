@@ -3,22 +3,21 @@
 A Telegram bot built with Python, `aiogram 3`, **SQLite**, and **APScheduler** to track subjects, tasks, and deadlines.
 
 ## Features
-- `/start` command shows a main menu with:
+- `/start` command shows a persistent **Reply Keyboard** menu with:
   - **➕ Add Deadline**
   - **📋 My list** (shows user's deadlines sorted chronologically by due date)
   - **⏰ Set Reminder** (lets users choose a daily reminder time in `HH:MM` format)
 - **Daily Reminders**:
   - Automatically checks every day at the user-specified time and sends a notification listing tasks due **today** and **tomorrow**.
   - ⚠️ **Time Zone Notice**: Reminders operate based on the **Server's Local Time Zone** where the Python script is running.
-- Under each item in "📋 My list", inline buttons:
-  - **✅ Done**: Marks the task as finished and removes it.
-  - **🗑 Delete**: Asks for confirmation ("Yes / No") before deleting.
+- **List Management via Chat Commands/Reply**:
+  - In "📋 My list", tasks are numbered. Type `done <number>` (e.g. `done 1`) to mark as done and remove, or `delete <number>` (e.g. `delete 1`) to prompt a confirmation ("Yes / No").
 - Step-by-step FSM workflow for adding deadlines:
   1. Subject
   2. Task description
   3. Due date (`DD.MM` format with strict calendar validation & refusal of incorrect dates)
 - Persistent SQLite storage (`deadlines.db`), keeping each user's homework and reminder schedules separate.
-- Cancel button available at every step.
+- **❌ Cancel** reply button available at every step.
 - Secrets loaded securely from `.env`.
 
 ---

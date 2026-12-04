@@ -10,12 +10,7 @@ from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from database import (
@@ -46,19 +41,23 @@ class SetReminder(StatesGroup):
   waiting_for_time = State()
 
 
+class ConfirmDelete(StatesGroup):
+  waiting_for_confirmation = State()
+
+
 def get_main_menu_keyboard():
-  return InlineKeyboardMarkup(
-      inline_keyboard=[
-          [InlineKeyboardButton(text="➕ Add Deadline", callback_data="start_add")],
-          [InlineKeyboardButton(text="📋 My list", callback_data="show_list")],
-          [InlineKeyboardButton(text="⏰ Set Reminder", callback_data="start_reminder")],
-      ]
+  return ReplyKeyboardMarkup(
+      keyboard=[
+          [KeyboardButton(text="➕ Add Deadline"), KeyboardButton(text="📋 My list")],
+          [KeyboardButton(text="⏰ Set Reminder")],
+      ],
+      resize_keyboard=True,
   )
 
 
 def get_cancel_keyboard():
-  return InlineKeyboardMarkup(
-      inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_action")]]
+  return ReplyKeyboardMarkup(
+      keyboard=[[KeyboardButton(text="❌ Cancel")]], resize_keyboard=True
   )
 
 
@@ -68,51 +67,142 @@ async def cmd_start(message: Message, state: FSMContext):
   await message.answer(
       "🦆 *Quack! Welcome to Deadline Duck!*\n\n"
       "I'm here to help you keep track of your homework and deadlines.\n"
-      "Choose an option below:",
+      "Choose an option from the keyboard below:",
       reply_markup=get_main_menu_keyboard(),
       parse_mode="Markdown",
   )
 
 
-@router.callback_query(F.data == "start_add")
-async def start_add_process(callback: CallbackQuery, state: FSMContext):
+@router.message(F.text == "❌ Cancel")
+async def cancel_action(message: Message, state: FSMContext):
+  await state.clear()
+  await message.answer(
+      "❌ Action cancelled. Choose an option:", reply_markup=get_main_menu_keyboard()
+  )
+
+
+@router.message(F.text == "➕ Add Deadline")
+async def start_add_process(message: Message, state: FSMContext):
   await state.set_state(AddDeadline.waiting_for_subject)
-  await callback.message.edit_text(
+  await message.answer(
       "📚 *Step 1/3: Subject*\n\n"
       "Please enter the subject name (e.g., Math, Physics):",
       reply_markup=get_cancel_keyboard(),
       parse_mode="Markdown",
   )
-  await callback.answer()
 
 
-@router.callback_query(F.data == "start_reminder")
-async def start_reminder_process(callback: CallbackQuery, state: FSMContext):
+@router.message(F.text == "⏰ Set Reminder")
+async def start_reminder_process(message: Message, state: FSMContext):
   await state.set_state(SetReminder.waiting_for_time)
-  await callback.message.edit_text(
+  await message.answer(
       "⏰ *Set Daily Reminder Time*\n\n"
       "Please enter the time you want to receive your daily reminders in *HH:MM* format (24-hour clock, e.g., 09:00 or 21:30).\n\n"
       "⚠️ *Time Zone Notice:* Reminders are sent based on the **Server's Local Time Zone**.",
       reply_markup=get_cancel_keyboard(),
       parse_mode="Markdown",
   )
-  await callback.answer()
 
 
-@router.callback_query(F.data == "cancel_action")
-async def cancel_process(callback: CallbackQuery, state: FSMContext):
-  await state.clear()
-  await callback.message.edit_text(
-      "❌ Action cancelled. Choose an option:", reply_markup=get_main_menu_keyboard()
+async def show_list_as_message(message: Message):
+  user_id = message.from_user.id
+  deadlines = get_user_deadlines(user_id)
+
+  if not deadlines:
+    text = (
+        "📋 *Your Deadlines*\n\nYour list is currently empty! Quack 🦆"
+    )
+  else:
+    text = (
+        "📋 *Your Deadlines (Sorted by Date)*:\n\n"
+        "To complete or delete a task, type `done <number>` or `delete"
+        " <number>` (e.g. `done 1` or `delete 1`):\n\n"
+    )
+    for idx, (deadline_id, subject, task, due_date_str) in enumerate(deadlines, 1):
+      dt = datetime.strptime(due_date_str, "%Y-%m-%d")
+      pretty_date = dt.strftime("%d %B (%Y)")
+      text += f"*{idx}. {subject}* - {task}\n   📅 Due: `{pretty_date}`\n\n"
+
+  await message.answer(
+      text, reply_markup=get_main_menu_keyboard(), parse_mode="Markdown"
   )
-  await callback.answer()
+
+
+@router.message(F.text == "📋 My list")
+async def cmd_my_list(message: Message, state: FSMContext):
+  await state.clear()
+  await show_list_as_message(message)
+
+
+@router.message(F.text.regexp(r"^(done|delete)\s+(\d+)$", flags=re.IGNORECASE))
+async def handle_list_action(message: Message, state: FSMContext):
+  match = re.match(r"^(done|delete)\s+(\d+)$", message.text, re.IGNORECASE)
+  if not match:
+    return
+
+  action = match.group(1).lower()
+  item_idx = int(match.group(2))
+
+  user_id = message.from_user.id
+  deadlines = get_user_deadlines(user_id)
+
+  if item_idx < 1 or item_idx > len(deadlines):
+    await message.answer(
+        "❌ Invalid deadline number. Check your list and try again.",
+        reply_markup=get_main_menu_keyboard(),
+    )
+    return
+
+  deadline_id, subject, task, due_date_str = deadlines[item_idx - 1]
+
+  if action == "done":
+    delete_deadline(deadline_id)
+    await message.answer(
+        f"✅ Task *{subject} - {task}* marked as done and removed!",
+        reply_markup=get_main_menu_keyboard(),
+        parse_mode="Markdown",
+    )
+    await show_list_as_message(message)
+  elif action == "delete":
+    await state.set_state(ConfirmDelete.waiting_for_confirmation)
+    await state.update_data(deadline_id=deadline_id)
+    await message.answer(
+        f"🗑 Are you sure you want to delete deadline *#{item_idx}: {subject} - {task}*?",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="✅ Yes, Delete"), KeyboardButton(text="❌ No, Cancel")],
+            ],
+            resize_keyboard=True,
+        ),
+        parse_mode="Markdown",
+    )
+
+
+@router.message(ConfirmDelete.waiting_for_confirmation)
+async def process_delete_confirmation(message: Message, state: FSMContext):
+  text = message.text.strip()
+  if text == "✅ Yes, Delete":
+    data = await state.get_data()
+    deadline_id = data.get("deadline_id")
+    if deadline_id:
+      delete_deadline(deadline_id)
+    await state.clear()
+    await message.answer(
+        "🗑 Deadline deleted successfully.", reply_markup=get_main_menu_keyboard()
+    )
+    await show_list_as_message(message)
+  else:
+    await state.clear()
+    await message.answer(
+        "❌ Deletion cancelled.", reply_markup=get_main_menu_keyboard()
+    )
+    await show_list_as_message(message)
 
 
 @router.message(SetReminder.waiting_for_time)
 async def process_reminder_time(message: Message, state: FSMContext):
   time_str = message.text.strip()
 
-  # Validate HH:MM format
   if not re.match(r"^\d{2}:\d{2}$", time_str):
     await message.answer(
         "❌ *Invalid format!* Please use `HH:MM` format (24-hour clock, e.g., 09:00). Try again:",
@@ -121,13 +211,12 @@ async def process_reminder_time(message: Message, state: FSMContext):
     )
     return
 
-  # Validate actual time values
   try:
     parsed_time = datetime.strptime(time_str, "%H:%M")
     formatted_time = parsed_time.strftime("%H:%M")
   except ValueError:
     await message.answer(
-        "❌ *Invalid time!* Please enter a valid time (e.g., 23:45 is valid, 25:61 is not). Try again:",
+        "❌ *Invalid time!* Please enter a valid time (e.g., 23:45). Try again:",
         reply_markup=get_cancel_keyboard(),
         parse_mode="Markdown",
     )
@@ -137,98 +226,12 @@ async def process_reminder_time(message: Message, state: FSMContext):
   set_user_reminder(user_id, formatted_time)
   await state.clear()
 
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[[InlineKeyboardButton(text="🏠 Main Menu", callback_data="main_menu")]]
-  )
   await message.answer(
       f"✅ *Reminder Successfully Set!* 🦆\n\n"
       f"I will send you a reminder every day at *{formatted_time}* (Server Local Time) for tasks due today and tomorrow.",
-      reply_markup=keyboard,
-      parse_mode="Markdown",
-  )
-
-
-@router.callback_query(F.data == "show_list")
-async def show_list_process(callback: CallbackQuery, state: FSMContext):
-  await state.clear()
-  user_id = callback.from_user.id
-  deadlines = get_user_deadlines(user_id)
-
-  if not deadlines:
-    text = "📋 *Your Deadlines*\n\nYour list is currently empty! Quack 🦆"
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="➕ Add Deadline", callback_data="start_add")],
-            [InlineKeyboardButton(text="🏠 Main Menu", callback_data="main_menu")],
-        ]
-    )
-  else:
-    text = "📋 *Your Deadlines (Sorted by Date)*:\n\n"
-    keyboard_rows = []
-    for idx, (deadline_id, subject, task, due_date_str) in enumerate(deadlines, 1):
-      dt = datetime.strptime(due_date_str, "%Y-%m-%d")
-      pretty_date = dt.strftime("%d %B (%Y)")
-      text += f"*{idx}. {subject}* - {task}\n   📅 Due: `{pretty_date}`\n\n"
-
-      keyboard_rows.append([
-          InlineKeyboardButton(text="✅ Done", callback_data=f"done_{deadline_id}"),
-          InlineKeyboardButton(text="🗑 Delete", callback_data=f"ask_delete_{deadline_id}"),
-      ])
-
-    keyboard_rows.append([
-        InlineKeyboardButton(text="➕ Add Deadline", callback_data="start_add"),
-        InlineKeyboardButton(text="🏠 Main Menu", callback_data="main_menu"),
-    ])
-    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
-
-  await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
-  await callback.answer()
-
-
-@router.callback_query(F.data.startswith("done_"))
-async def done_deadline(callback: CallbackQuery, state: FSMContext):
-  deadline_id = int(callback.data.split("_")[1])
-  delete_deadline(deadline_id)
-  await callback.answer("✅ Great job! Task marked as done.")
-  await show_list_process(callback, state)
-
-
-@router.callback_query(F.data.startswith("ask_delete_"))
-async def ask_delete_deadline(callback: CallbackQuery, state: FSMContext):
-  deadline_id = int(callback.data.split("_")[2])
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[
-          [
-              InlineKeyboardButton(text="✅ Yes, Delete", callback_data=f"conf_del_{deadline_id}"),
-              InlineKeyboardButton(text="❌ No, Cancel", callback_data="show_list"),
-          ]
-      ]
-  )
-  await callback.message.edit_text(
-      "🗑 *Are you sure you want to delete this deadline?*",
-      reply_markup=keyboard,
-      parse_mode="Markdown",
-  )
-  await callback.answer()
-
-
-@router.callback_query(F.data.startswith("conf_del_"))
-async def confirm_delete_deadline(callback: CallbackQuery, state: FSMContext):
-  deadline_id = int(callback.data.split("_")[2])
-  delete_deadline(deadline_id)
-  await callback.answer("🗑 Deadline deleted successfully.")
-  await show_list_process(callback, state)
-
-
-@router.callback_query(F.data == "main_menu")
-async def main_menu_process(callback: CallbackQuery, state: FSMContext):
-  await state.clear()
-  await callback.message.edit_text(
-      "🦆 *Deadline Duck Menu*:\n\nChoose an option below:",
       reply_markup=get_main_menu_keyboard(),
       parse_mode="Markdown",
   )
-  await callback.answer()
 
 
 @router.message(AddDeadline.waiting_for_subject)
@@ -276,7 +279,6 @@ async def process_task(message: Message, state: FSMContext):
 async def process_date(message: Message, state: FSMContext):
   date_str = message.text.strip()
 
-  # Validate format DD.MM
   if not re.match(r"^\d{2}\.\d{2}$", date_str):
     await message.answer(
         "❌ *Invalid format!* Please use `DD.MM` format (e.g., 15.06 for June 15th). Try again:",
@@ -285,11 +287,9 @@ async def process_date(message: Message, state: FSMContext):
     )
     return
 
-  # Validate actual calendar date
   try:
     current_year = datetime.now().year
     parsed_date = datetime.strptime(f"{date_str}.{current_year}", "%d.%m.%Y")
-    # If date is in the past, assume next year
     if parsed_date.date() < datetime.now().date():
       parsed_date = datetime.strptime(f"{date_str}.{current_year + 1}", "%d.%m.%Y")
   except ValueError:
@@ -306,25 +306,17 @@ async def process_date(message: Message, state: FSMContext):
   iso_date = parsed_date.strftime("%Y-%m-%d")
   pretty_date = parsed_date.strftime("%d %B")
 
-  # Save to SQLite database separately for each user
   user_id = message.from_user.id
   add_deadline(user_id, subject, task, iso_date)
 
   await state.clear()
-
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[
-          [InlineKeyboardButton(text="➕ Add Another", callback_data="start_add")],
-          [InlineKeyboardButton(text="📋 My list", callback_data="show_list")],
-      ]
-  )
 
   await message.answer(
       "✅ *Deadline Successfully Saved!* 🦆\n\n"
       f"📚 Subject: *{subject}*\n"
       f"📝 Task: *{task}*\n"
       f"📅 Due Date: *{pretty_date}*",
-      reply_markup=keyboard,
+      reply_markup=get_main_menu_keyboard(),
       parse_mode="Markdown",
   )
 
@@ -362,19 +354,17 @@ async def main():
     print("Error: BOT_TOKEN is not set in .env file.")
     return
 
-  # Initialize SQLite database
   init_db()
 
   bot = Bot(token=TOKEN)
   dp = Dispatcher(storage=MemoryStorage())
   dp.include_router(router)
 
-  # Setup APScheduler for daily reminders checking every minute
   scheduler = AsyncIOScheduler()
   scheduler.add_job(check_reminders, "interval", minutes=1, args=[bot])
   scheduler.start()
 
-  print("Deadline Duck is starting with daily reminder scheduler...")
+  print("Deadline Duck is starting with reply buttons and daily reminder scheduler...")
   await dp.start_polling(bot)
 
 
